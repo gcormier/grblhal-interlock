@@ -26,6 +26,25 @@
 
 #include "driver.h"
 
+// Core build 20261229 removed hal.port, and with it the only pointer the inverse interlock
+// could hook. From that build on the ioport_digital_out() symbol is intercepted at link time
+// instead, which requires the linker option --wrap=ioport_digital_out. library.json and
+// CMakeLists.txt add it, other build systems must do so themselves.
+#define IL_WRAP_DIGITAL_OUT (SPINDLE_INTERLOCK_ENABLE && GRBL_BUILD >= 20261229)
+
+#if !IL_WRAP_DIGITAL_OUT
+
+// The linker option may be present when the wrapper is not needed: older core or plugin
+// disabled. Pass writes straight through. Weak, so that linking without the option works too.
+bool __real_ioport_digital_out (uint8_t port, uint32_t value) __attribute__((weak));
+
+bool __wrap_ioport_digital_out (uint8_t port, uint32_t value)
+{
+    return __real_ioport_digital_out(port, value);
+}
+
+#endif
+
 #if SPINDLE_INTERLOCK_ENABLE
 
 #include <stdio.h>
@@ -111,7 +130,9 @@ static on_spindle_select_ptr        prev_on_spindle_select      = NULL;
 static on_spindle_programmed_ptr    prev_on_spindle_programmed  = NULL;
 static on_execute_realtime_ptr      prev_on_execute_realtime    = NULL;
 static spindle_set_state_ptr        prev_set_state              = NULL;
+#if !IL_WRAP_DIGITAL_OUT
 static digital_out_ptr              prev_digital_out            = NULL;
+#endif
 
 // ── forward interlock ──────────────────────────────────────────────────────────
 
@@ -217,23 +238,54 @@ static bool is_guarded (uint8_t port)
     return false;
 }
 
-// Wrapper installed over hal.port.digital_out. M62/M63 synced outputs call this from
-// the stepper ISR, so it MUST be ISR-safe: no allocation, no blocking, no reporting.
-// Suppress the write, queue an E-stop (system_set_exec_alarm is an atomic flag write —
-// the only alarm primitive safe from an ISR), and flag the block; the descriptive message
-// is reported later from on_execute_realtime (task context).
+// Returns true if a write to the port must be suppressed. Outputs may be written from
+// interrupt context, so this MUST be ISR-safe: no allocation, no blocking, no reporting.
+// Queue an E-stop (system_set_exec_alarm is an atomic flag write, the only alarm primitive
+// safe from an ISR) and flag the block; the descriptive message is reported later from
+// on_execute_realtime (task context).
+static bool veto_digital_out (uint8_t port)
+{
+    if (!(spindle_active && is_guarded(port)))
+        return false;
+
+    blocked_port = port;
+    output_blocked = true;
+    trigger_interlock_estop();
+
+    return true;
+}
+
+#if IL_WRAP_DIGITAL_OUT
+
+// Every call to ioport_digital_out() from outside ioports.c lands here, including M64/M65
+// (gcode.c) and M62/M63 (stepper.c). The port is the macro Pxxx number, not yet mapped to a
+// physical port.
+bool __real_ioport_digital_out (uint8_t port, uint32_t value);
+
+// Assigned in spindle_interlock_init() to fail the build with an undefined reference to
+// __real_ioport_digital_out when the linker option is missing. The reference in the wrapper
+// is not enough: nothing calls the wrapper then, so --gc-sections drops it without an error
+// and outputs are left unguarded. Volatile, so that the assignment is not optimized away.
+static bool (*volatile wrap_link_check)(uint8_t port, uint32_t value);
+
+bool __wrap_ioport_digital_out (uint8_t port, uint32_t value)
+{
+    return veto_digital_out(port) || __real_ioport_digital_out(port, value);
+}
+
+#else
+
+// Wrapper installed over hal.port.digital_out.
 static void onDigitalOut (uint8_t port, bool on)
 {
-    if (spindle_active && is_guarded(port)) {
-        blocked_port = port;
-        output_blocked = true;
-        trigger_interlock_estop();
+    if (veto_digital_out(port))
         return;     // suppress write
-    }
 
     if (prev_digital_out)
         prev_digital_out(port, on);
 }
+
+#endif
 
 // ── event callbacks ────────────────────────────────────────────────────────────
 
@@ -265,7 +317,7 @@ static void on_report_options (bool newopt)
         prev_on_report_options(newopt);
 
     if (!newopt)
-        report_plugin("Interlock", "0.7.1");
+        report_plugin("Interlock", "0.8");
 }
 
 // ── settings set/get ───────────────────────────────────────────────────────────
@@ -471,10 +523,14 @@ void spindle_interlock_init (void)
     prev_on_execute_realtime = grbl.on_execute_realtime;
     grbl.on_execute_realtime = on_execute_realtime;
 
+#if IL_WRAP_DIGITAL_OUT
+    wrap_link_check = __real_ioport_digital_out;
+#else
     // Inverse interlock: wrap the digital output handler (intercepts M62-M65). Safe to
     // do here — plugins_init runs after the core has installed its ioports aggregator.
     prev_digital_out = hal.port.digital_out;
     hal.port.digital_out = onDigitalOut;
+#endif
 
     prev_on_report_options = grbl.on_report_options;
     grbl.on_report_options = on_report_options;

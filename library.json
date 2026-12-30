@@ -1,0 +1,9 @@
+{
+  "name": "grblhal-interlock",
+  "version": "0.8.0",
+  "description": "Spindle safety interlock plugin for grblHAL",
+  "license": "LGPL-3.0",
+  "build": {
+    "flags": "-Wl,--wrap=ioport_digital_out"
+  }
+}
