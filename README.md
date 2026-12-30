@@ -156,6 +156,9 @@ target_sources(${CMAKE_PROJECT_NAME} PRIVATE
 target_include_directories(${CMAKE_PROJECT_NAME} PRIVATE
     plugins/interlock
 )
+target_link_options(${CMAKE_PROJECT_NAME} PRIVATE
+    -Wl,--wrap=ioport_digital_out
+)
 ```
 
 ### 3b. Build with PlatformIO
@@ -168,11 +171,22 @@ lib_deps =
     https://github.com/gcormier/grblhal-interlock
 ```
 
+The linker option below is added automatically from `library.json`.
+
+### Linker option
+
+From core build 20261229 the core no longer has a function pointer (`hal.port.digital_out`) for a plugin to hook, so the inverse interlock intercepts `ioport_digital_out()` at link time instead. This needs the linker option `-Wl,--wrap=ioport_digital_out`. PlatformIO and the CMake library target in `CMakeLists.txt` add it for you; with any other build system (e.g. STM32CubeIDE) add it to the linker flags yourself.
+
+If the option is missing the build fails with ``undefined reference to `__real_ioport_digital_out'``. Do not work around this error, the inverse interlock would not be active. Link time optimization (`-flto`) is not supported.
+
+Older cores do not need the option, but it is harmless there: the plugin still hooks `hal.port.digital_out`.
+
 ---
 
 ## Requirements
 
 - grblHAL core with ioports support (`IOPORTS_ENABLE`)
+- With core build 20261229 or later: a GNU compatible linker and the [linker option](#linker-option) above
 - A single **enabled** spindle (`N_SYS_SPINDLE` = 1, the grblHAL default). See [Multiple spindles](#multiple-spindles).
 - Tested on STM32F4xx (SLBEXT); should work on any grblHAL driver with ioports and output readback
 
