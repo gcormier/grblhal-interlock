@@ -96,9 +96,10 @@ static char il_inv_max[4];
 
 // spindle_active is the only spindle-state source safe to read from the stepper ISR
 // (where M62/M63 synced outputs fire). Set/cleared in on_spindle_programmed (task context)
-// and also cleared by the set_state wrapper whenever the spindle is commanded off or a
-// start is blocked: reset/E-stop turns the spindle off via set_state without calling
-// on_spindle_programmed, which would otherwise leave the inverse interlock armed.
+// and by the set_state wrapper on every spindle command. The wrapper is needed because the
+// core does not call on_spindle_programmed for all of them: reset/E-stop turns the spindle
+// off, and spindle_restore() may turn it back on (e.g. after a manual tool change), through
+// set_state only.
 static volatile bool spindle_active = false;
 static volatile bool output_blocked = false;   // set in ISR-context wrapper, reported from realtime
 static volatile uint8_t blocked_port = IOPORT_UNASSIGNED;   // guarded port that fired the inverse veto
@@ -185,8 +186,7 @@ static void onSpindleSetState (spindle_ptrs_t *spindle, spindle_state_t state, f
         return;     // do not chain — spindle stays off
     }
 
-    if (!state.on)
-        spindle_active = false;
+    spindle_active = state.on;      // set before the hardware is started
 
     if (prev_set_state)
         prev_set_state(spindle, state, rpm);
@@ -265,7 +265,7 @@ static void on_report_options (bool newopt)
         prev_on_report_options(newopt);
 
     if (!newopt)
-        report_plugin("Interlock", "0.7");
+        report_plugin("Interlock", "0.7.1");
 }
 
 // ── settings set/get ───────────────────────────────────────────────────────────
